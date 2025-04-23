@@ -209,6 +209,12 @@ function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.E
       }
 
       const eventCopy = copyEvent(event, calendarId);
+      
+      if (eventCopy.sequence < primaryCopy.sequence) {
+        eventCopy.sequence = primaryCopy.sequence
+        Logger.log('Warning: adjusted out of sync event sequence.');
+      }
+
       try {
         Calendar.Events.update(eventCopy, primaryCalId, primaryCopy.id);
       } catch (e) {
