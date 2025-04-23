@@ -176,7 +176,7 @@ function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.E
     }
   }
 
-  const isTransparent = event.transparency === 'transparent'
+  const isTransparent = event.transparency === 'transparent' // The event does not block time on the calendar. 
   const isCancelled = event.status === 'cancelled'
   const isInvitation = event.organizer && event.organizer.email != calendarId
   let isAccepted = false
