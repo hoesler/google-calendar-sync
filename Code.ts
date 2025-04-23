@@ -1,3 +1,12 @@
+enum EventType {
+  Default = "default",
+  OutOfOffice = "outOfOffice",
+  Birthday = 'birthday',
+  FocusTime = 'focusTime',
+  FromGmail = 'fromGmail',
+  WorkingLocation = 'workingLocation'
+}
+
 enum EventVisibillity {
   Default = "default",
   Public = "public",
@@ -100,7 +109,7 @@ function fetchEvents(calendarId: string, callback: EventCallback, fullSync=false
     }
     
     response.items
-      .filter(event => event['eventType'] != "outOfOffice")
+      .filter(event => event['eventType'] === EventType.Default)
       .forEach(event => callback(calendarId, event));
 
     pageToken = response.nextPageToken;
