@@ -71,7 +71,11 @@ function formatEventDate(date: GoogleAppsScript.Calendar.Schema.EventDateTime): 
   }
 }
 
-type EventCallback = (calendarId: string, event: GoogleAppsScript.Calendar.Schema.Event) => void;
+/**
+ * Handles one event. Returns false if handling failed and the event should be
+ * fetched again on the next sync.
+ */
+type EventCallback = (calendarId: string, event: GoogleAppsScript.Calendar.Schema.Event) => boolean;
 
 function fetchEvents(calendarId: string, callback: EventCallback, fullSync=false) {
   const properties = PropertiesService.getUserProperties();
@@ -91,7 +95,8 @@ function fetchEvents(calendarId: string, callback: EventCallback, fullSync=false
   // Retrieve events one page at a time.
   let pageToken: string;
   let response: GoogleAppsScript.Calendar.Schema.Events;
-  
+  let failures = 0;
+
   do {
     try {
       options.pageToken = pageToken;
@@ -110,13 +115,39 @@ function fetchEvents(calendarId: string, callback: EventCallback, fullSync=false
     
     response.items
       .filter(event => event['eventType'] === EventType.Default)
-      .forEach(event => callback(calendarId, event));
+      .forEach(event => {
+        if (!callback(calendarId, event)) {
+          failures++;
+        }
+      });
 
     pageToken = response.nextPageToken;
 
   } while (pageToken);
 
+  if (failures > 0) {
+    // Keep the previous sync token so the failed changes are fetched again on the next run.
+    Logger.log('%s event(s) failed to sync for %s. Not advancing the sync token.', failures, calendarId);
+    return;
+  }
+
   properties.setProperty(syncTokenKey, response.nextSyncToken);
+}
+
+function isSequenceError(e: Error): boolean {
+  return /sequence/i.test(e.message);
+}
+
+/**
+ * Returns the highest sequence of any event in the calendar with the given iCalUID,
+ * including deleted ones, or undefined if there is none.
+ */
+function findMaxSequence(calendarId: string, iCalUID: string): number | undefined {
+  const existing = Calendar.Events.list(calendarId, { iCalUID: iCalUID, showDeleted: true }).items || [];
+  if (existing.length === 0) {
+    return undefined;
+  }
+  return Math.max(...existing.map(e => e.sequence ?? 0));
 }
 
 function copyEvent(event: GoogleAppsScript.Calendar.Schema.Event, calendarId: string): GoogleAppsScript.Calendar.Schema.Event {
@@ -162,7 +193,7 @@ function copyEvent(event: GoogleAppsScript.Calendar.Schema.Event, calendarId: st
   return eventCopy
 }
 
-function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.Event) {
+function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.Event): boolean {
   const primaryCalId = 'primary';
   let primaryCopy: GoogleAppsScript.Calendar.Schema.Event | null | undefined;
   
@@ -195,7 +226,8 @@ function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.E
       try {
         Calendar.Events.remove(primaryCalId, primaryCopy.id);
       } catch (e) {
-        Logger.log('Error attempting to remove event: %s. Skipping.', e.toString());
+        Logger.log('Error attempting to remove event: %s.', e.toString());
+        return false;
       }
     }
   }
@@ -205,20 +237,20 @@ function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.E
       
       if (primaryCopy.locked) {
         Logger.log('Error: Cannot update a locked event');
-        return;
+        return true; // Permanent condition, retrying would not help.
       }
 
       const eventCopy = copyEvent(event, calendarId);
-      
-      if (eventCopy.sequence < primaryCopy.sequence) {
-        eventCopy.sequence = primaryCopy.sequence
-        Logger.log('Warning: adjusted out of sync event sequence.');
-      }
+
+      // The primary copy's sequence can be ahead of the source (e.g. after it was edited there).
+      // Updates with a lower sequence are rejected, so never send one below the primary copy's.
+      eventCopy.sequence = Math.max(eventCopy.sequence ?? 0, primaryCopy.sequence ?? 0);
 
       try {
         Calendar.Events.update(eventCopy, primaryCalId, primaryCopy.id);
       } catch (e) {
-        Logger.log('Error attempting to update event: %s. Skipping.', e.toString());
+        Logger.log('Error attempting to update event: %s.', e.toString());
+        return false;
       }
 
     } else {
@@ -227,24 +259,42 @@ function syncEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.E
       try {
         Calendar.Events.import(eventCopy, primaryCalId);
       } catch (e) {
-        Logger.log('Error attempting to import event: %s. Skipping.', e.toString());
+        if (!isSequenceError(e)) {
+          Logger.log('Error attempting to import event: %s.', e.toString());
+          return false;
+        }
+        // The primary calendar already knows this iCalUID with a higher sequence
+        // (e.g. a deleted copy). Retry with the highest known sequence.
+        try {
+          const maxSequence = findMaxSequence(primaryCalId, eventCopy.iCalUID);
+          if (maxSequence === undefined) {
+            throw e;
+          }
+          eventCopy.sequence = Math.max(eventCopy.sequence ?? 0, maxSequence);
+          Logger.log('Retrying import with adjusted sequence %s.', eventCopy.sequence);
+          Calendar.Events.import(eventCopy, primaryCalId);
+        } catch (retryError) {
+          Logger.log('Error attempting to import event: %s.', retryError.toString());
+          return false;
+        }
       }
     }
   }
+  return true;
 }
 
-function deleteEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.Event) {
+function deleteEvent(calendarId: string, event: GoogleAppsScript.Calendar.Schema.Event): boolean {
   const primaryCalId = 'primary';
   Logger.log('Deleting primary copy for: [%s] %s', event.start ? formatEventDate(event.start) : 'undefined', event.summary);
   try {
     Calendar.Events.remove(primaryCalId, event.id);
   } catch (e) {
-    if (e.message.endsWith('Not Found')) {
-      return
-    } else {
-      Logger.log('Error attempting to remove event: %s. Skipping.', e.toString());
+    if (!e.message.endsWith('Not Found')) {
+      Logger.log('Error attempting to remove event: %s.', e.toString());
+      return false;
     }
   }
+  return true;
 }
 
 interface EventUpdated {
